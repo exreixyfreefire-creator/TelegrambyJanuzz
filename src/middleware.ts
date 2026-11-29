@@ -2,16 +2,23 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { AUTH_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
 
+const PUBLIC_PWA_PATHS = new Set([
+  "/manifest.json",
+  "/sw.js",
+  "/icon-192.png",
+  "/icon-512.png",
+  "/favicon.ico",
+]);
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  // Allow Next.js internal assets and the login page
+  // Allow Next.js internal assets, PWA manifest/icons/service worker, and login page
   if (
     pathname.startsWith("/_next") ||
-    pathname === "/favicon.ico" ||
+    PUBLIC_PWA_PATHS.has(pathname) ||
     pathname === "/login"
   ) {
-    // If already authenticated on /login, redirect straight to the client
     if (pathname === "/login") {
       const token = request.cookies.get(AUTH_COOKIE_NAME)?.value;
       if (await verifySessionToken(token)) {
@@ -25,7 +32,6 @@ export async function middleware(request: NextRequest) {
   const isAuthenticated = await verifySessionToken(token);
 
   if (!isAuthenticated) {
-    // Protect all API routes with 401 JSON
     if (pathname.startsWith("/api/")) {
       return NextResponse.json(
         { error: "Unauthorized. Please unlock with your access PIN." },
@@ -36,7 +42,6 @@ export async function middleware(request: NextRequest) {
       );
     }
 
-    // Redirect unauthenticated page requests to /login
     const loginUrl = new URL("/login", request.url);
     return NextResponse.redirect(loginUrl);
   }
@@ -45,5 +50,7 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+  matcher: [
+    "/((?!_next/static|_next/image|favicon.ico|manifest.json|sw.js|icon-192.png|icon-512.png).*)",
+  ],
 };
