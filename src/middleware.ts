@@ -13,9 +13,11 @@ const PUBLIC_PWA_PATHS = new Set([
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  // Allow Next.js internal assets, PWA manifest/icons/service worker, and login page
+  // Allow Next.js internals, PWA files, Digital Asset Links (/.well-known/* for
+  // full-screen Android APK without browser URL bar), and the login page
   if (
     pathname.startsWith("/_next") ||
+    pathname.startsWith("/.well-known/") ||
     PUBLIC_PWA_PATHS.has(pathname) ||
     pathname === "/login"
   ) {
@@ -51,6 +53,6 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|manifest.json|sw.js|icon-192.png|icon-512.png).*)",
+    "/((?!_next/static|_next/image|favicon.ico|manifest.json|sw.js|icon-192.png|icon-512.png|\\.well-known/).*)",
   ],
 };
