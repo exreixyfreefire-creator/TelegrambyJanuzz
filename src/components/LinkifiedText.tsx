@@ -1,7 +1,142 @@
 import React from "react";
 import type { MessageEntitySpan } from "@/types/telegram";
 
-const URL_SPLIT_REGEX = /(\b(?:https?:\/\/|www\.)[^\s<>"'`)\]]+)/gi;
+const URL_SPLIT_REGEX =
+  /(\b(?:https?:\/\/|tg:\/\/|www\.|t\.me\/)[^\s<>"'`)\]]+)/gi;
+
+export interface TelegramLinkTarget {
+  chatId?: string;
+  username?: string;
+  messageId?: number;
+  originalUrl: string;
+}
+
+const RESERVED_TME_PATHS = new Set([
+  "joinchat",
+  "addstickers",
+  "addemoji",
+  "addlist",
+  "addtheme",
+  "share",
+  "proxy",
+  "socks",
+  "bg",
+  "setlanguage",
+  "iv",
+  "login",
+  "confirmphone",
+  "contact",
+  "boost",
+]);
+
+/**
+ * Parses ALL internal Telegram deep links so they open directly inside
+ * Telegram By JaNuzz instead of launching the external Telegram app:
+ * - https://t.me/c/3418838028/399 (and ?single / ?comment=...)
+ * - https://t.me/c/3418838028/12/399 (topic thread links)
+ * - t.me/c/3418838028/399 (without protocol)
+ * - https://t.me/SciLinkPDF/145 or https://t.me/s/SciLinkPDF/145
+ * - tg://privatepost?channel=3418838028&post=399
+ * - tg://resolve?domain=SciLinkPDF&post=145
+ */
+export function parseTelegramInternalLink(
+  rawUrl: string
+): TelegramLinkTarget | null {
+  try {
+    const trimmed = rawUrl.trim();
+    const normalized =
+      /^(?:https?|tg):\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(normalized);
+
+    // Handle tg:// scheme links
+    if (parsed.protocol === "tg:") {
+      const action = parsed.hostname.toLowerCase();
+      if (action === "privatepost") {
+        const channel = parsed.searchParams.get("channel")?.trim();
+        const post = parsed.searchParams.get("post")?.trim();
+        if (channel && /^\d+$/.test(channel)) {
+          return {
+            chatId: `-100${channel}`,
+            messageId:
+              post && /^\d+$/.test(post) ? Number.parseInt(post, 10) : undefined,
+            originalUrl: rawUrl,
+          };
+        }
+      }
+      if (action === "resolve") {
+        const domain = parsed.searchParams.get("domain")?.trim();
+        const post = parsed.searchParams.get("post")?.trim();
+        if (domain && /^[a-zA-Z0-9_]{4,64}$/.test(domain)) {
+          return {
+            username: domain,
+            messageId:
+              post && /^\d+$/.test(post) ? Number.parseInt(post, 10) : undefined,
+            originalUrl: rawUrl,
+          };
+        }
+      }
+      return null;
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host !== "t.me" && host !== "telegram.me" && host !== "telegram.dog") {
+      return null;
+    }
+
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length === 0) return null;
+
+    // Private channel/supergroup: /c/<channel_id>/<msg_id> or /c/<channel_id>/<topic>/<msg_id>
+    if (
+      segments[0].toLowerCase() === "c" &&
+      segments.length >= 2 &&
+      /^\d+$/.test(segments[1])
+    ) {
+      const chatId = `-100${segments[1]}`;
+      const lastSeg = segments[segments.length - 1];
+      const messageId =
+        segments.length >= 3 && /^\d+$/.test(lastSeg)
+          ? Number.parseInt(lastSeg, 10)
+          : undefined;
+      return { chatId, messageId, originalUrl: rawUrl };
+    }
+
+    // Preview path: /s/<username>/<msg_id?>
+    if (
+      segments[0].toLowerCase() === "s" &&
+      segments.length >= 2 &&
+      /^[a-zA-Z0-9_]{4,64}$/.test(segments[1])
+    ) {
+      const username = segments[1];
+      const msgSeg = segments[2];
+      const messageId =
+        msgSeg && /^\d+$/.test(msgSeg) ? Number.parseInt(msgSeg, 10) : undefined;
+      return { username, messageId, originalUrl: rawUrl };
+    }
+
+    if (
+      segments[0].startsWith("+") ||
+      RESERVED_TME_PATHS.has(segments[0].toLowerCase())
+    ) {
+      return null;
+    }
+
+    // Public channel/group: /<username>/<msg_id?> or /<username>/<topic>/<msg_id>
+    if (/^[a-zA-Z0-9_]{4,64}$/.test(segments[0])) {
+      const username = segments[0];
+      const lastSeg = segments[segments.length - 1];
+      const messageId =
+        segments.length >= 2 && /^\d+$/.test(lastSeg)
+          ? Number.parseInt(lastSeg, 10)
+          : undefined;
+      return { username, messageId, originalUrl: rawUrl };
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -9,6 +144,9 @@ function escapeRegex(str: string): string {
 
 function toSafeHref(raw: string): string | null {
   const cleaned = raw.replace(/[.,!?;:]+$/, "");
+  if (/^tg:\/\//i.test(cleaned)) {
+    return cleaned;
+  }
   const withProtocol = /^https?:\/\//i.test(cleaned)
     ? cleaned
     : `https://${cleaned}`;
@@ -49,12 +187,65 @@ function highlightMatches(
   );
 }
 
+/**
+ * Renders internal Telegram links as <button type="button"> (NO href="https://t.me/...")
+ * so Android/iOS/Chrome/PWA can NEVER hijack the tap to launch the external Telegram app!
+ */
+function renderLinkNode(
+  href: string,
+  children: React.ReactNode,
+  key: string,
+  className: string,
+  onTelegramLinkClick?: (target: TelegramLinkTarget) => void
+) {
+  const tgTarget = onTelegramLinkClick
+    ? parseTelegramInternalLink(href)
+    : null;
+
+  if (tgTarget && onTelegramLinkClick) {
+    return (
+      <button
+        key={key}
+        type="button"
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onTelegramLinkClick(tgTarget);
+        }}
+        title="Open inside Telegram By JaNuzz"
+        className={`inline cursor-pointer border-0 bg-transparent p-0 text-left align-baseline ${className}`}
+      >
+        {children}
+      </button>
+    );
+  }
+
+  // Never render raw tg:// links as external anchors if unresolved
+  if (/^tg:\/\//i.test(href)) {
+    return <span key={key}>{children}</span>;
+  }
+
+  return (
+    <a
+      key={key}
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={href}
+      className={className}
+    >
+      {children}
+    </a>
+  );
+}
+
 function renderPlainWithAutoLinks(
   segment: string,
   keyPrefix: string,
   isBold: boolean,
   isOutgoing: boolean,
-  highlightQuery: string
+  highlightQuery: string,
+  onTelegramLinkClick?: (target: TelegramLinkTarget) => void
 ): React.ReactNode {
   const parts = segment.split(URL_SPLIT_REGEX);
   const linkClass = isOutgoing
@@ -63,7 +254,7 @@ function renderPlainWithAutoLinks(
 
   return parts.map((part, idx) => {
     if (!part) return null;
-    const isLikelyUrl = /^(?:https?:\/\/|www\.)/i.test(part);
+    const isLikelyUrl = /^(?:https?:\/\/|tg:\/\/|www\.|t\.me\/)/i.test(part);
     if (!isLikelyUrl) {
       const content = highlightMatches(
         part,
@@ -96,14 +287,13 @@ function renderPlainWithAutoLinks(
 
     return (
       <React.Fragment key={`${keyPrefix}-${idx}`}>
-        <a
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={`${linkClass} ${isBold ? "font-semibold" : ""}`}
-        >
-          {highlightMatches(displayUrl, highlightQuery, `${keyPrefix}-u-${idx}`)}
-        </a>
+        {renderLinkNode(
+          href,
+          highlightMatches(displayUrl, highlightQuery, `${keyPrefix}-u-${idx}`),
+          `${keyPrefix}-a-${idx}`,
+          `${linkClass} ${isBold ? "font-semibold" : ""}`,
+          onTelegramLinkClick
+        )}
         {trailingPunctuation}
       </React.Fragment>
     );
@@ -115,6 +305,7 @@ interface LinkifiedTextProps {
   entities?: MessageEntitySpan[];
   isOutgoing?: boolean;
   highlightQuery?: string;
+  onTelegramLinkClick?: (target: TelegramLinkTarget) => void;
 }
 
 export function LinkifiedText({
@@ -122,6 +313,7 @@ export function LinkifiedText({
   entities = [],
   isOutgoing = false,
   highlightQuery = "",
+  onTelegramLinkClick,
 }: LinkifiedTextProps) {
   if (!text) return null;
 
@@ -164,17 +356,12 @@ export function LinkifiedText({
         const isCode = active.some((e) => e.type === "code");
 
         if (urlEntity && urlEntity.url) {
-          return (
-            <a
-              key={start}
-              href={urlEntity.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              title={urlEntity.url}
-              className={`${linkClass} ${isBold ? "font-semibold" : ""}`}
-            >
-              {highlightMatches(slice, highlightQuery, `ent-${start}`)}
-            </a>
+          return renderLinkNode(
+            urlEntity.url,
+            highlightMatches(slice, highlightQuery, `ent-${start}`),
+            String(start),
+            `${linkClass} ${isBold ? "font-semibold" : ""}`,
+            onTelegramLinkClick
           );
         }
 
@@ -207,7 +394,8 @@ export function LinkifiedText({
               String(start),
               isBold,
               isOutgoing,
-              highlightQuery
+              highlightQuery,
+              onTelegramLinkClick
             )}
           </React.Fragment>
         );

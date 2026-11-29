@@ -13,13 +13,16 @@ const PUBLIC_PWA_PATHS = new Set([
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  // Allow Next.js internals, PWA files, Digital Asset Links (/.well-known/* for
-  // full-screen Android APK without browser URL bar), and the login page
+  // Allow Next.js internals, PWA files, Digital Asset Links, login, onboarding,
+  // and admin analytics (which enforces ADMIN_ANALYTICS_KEY directly)
   if (
     pathname.startsWith("/_next") ||
     pathname.startsWith("/.well-known/") ||
     PUBLIC_PWA_PATHS.has(pathname) ||
-    pathname === "/login"
+    pathname === "/login" ||
+    pathname === "/onboarding" ||
+    pathname === "/admin/analytics" ||
+    pathname === "/api/analytics"
   ) {
     if (pathname === "/login") {
       const token = request.cookies.get(AUTH_COOKIE_NAME)?.value;

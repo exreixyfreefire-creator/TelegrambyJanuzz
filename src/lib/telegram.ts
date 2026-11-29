@@ -27,7 +27,7 @@ const globalForTelegram = globalThis as unknown as {
   __tgDialogsInFlight?: Promise<{ chats: ChatDialog[]; folders: ChatFolder[] }>;
   __tgMessagesCache?: Map<
     string,
-    CacheEntry<{ chatTitle: string; messages: ChatMessage[] }>
+    CacheEntry<{ chatId: string; chatTitle: string; messages: ChatMessage[] }>
   >;
   __tgAvatarCache?: Map<string, CacheEntry<Buffer | null>>;
   __tgChatInfoCache?: Map<string, CacheEntry<ChatDetailsInfo>>;
@@ -37,11 +37,11 @@ const globalForTelegram = globalThis as unknown as {
   >;
 };
 
-const DIALOGS_TTL_MS = 15_000; // 15s shared cache for 1000+ concurrent users
-const MESSAGES_TTL_MS = 10_000; // 10s shared cache per chat
-const AVATAR_TTL_MS = 30 * 60_000; // 30m cache for profile photos
-const CHAT_INFO_TTL_MS = 5 * 60_000; // 5m cache for channel/group details
-const MEDIA_TTL_MS = 10 * 60_000; // 10m cache for small downloaded media (<= 8MB)
+const DIALOGS_TTL_MS = 15_000;
+const MESSAGES_TTL_MS = 10_000;
+const AVATAR_TTL_MS = 30 * 60_000;
+const CHAT_INFO_TTL_MS = 5 * 60_000;
+const MEDIA_TTL_MS = 10 * 60_000;
 const MAX_CACHED_MEDIA_BYTES = 8 * 1024 * 1024;
 const MAX_MEDIA_CACHE_ITEMS = 40;
 
@@ -79,6 +79,10 @@ function sanitizeHttpUrl(rawUrl: string): string | null {
   const trimmed = rawUrl.trim().replace(/[.,!?;:]+$/, "");
   if (!trimmed) return null;
 
+  if (/^tg:\/\/(?:privatepost|resolve)\?/i.test(trimmed)) {
+    return trimmed;
+  }
+
   const candidate = /^https?:\/\//i.test(trimmed)
     ? trimmed
     : `https://${trimmed}`;
@@ -92,6 +96,24 @@ function sanitizeHttpUrl(rawUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+function extractInlineButtons(
+  replyMarkup: Api.TypeReplyMarkup | undefined
+): { text: string; url: string }[] {
+  if (!(replyMarkup instanceof Api.ReplyInlineMarkup)) return [];
+  const buttons: { text: string; url: string }[] = [];
+  for (const row of replyMarkup.rows ?? []) {
+    for (const btn of row.buttons ?? []) {
+      if (btn instanceof Api.KeyboardButtonUrl && btn.url) {
+        const safe = sanitizeHttpUrl(btn.url);
+        if (safe) {
+          buttons.push({ text: btn.text || "Open Link", url: safe });
+        }
+      }
+    }
+  }
+  return buttons;
 }
 
 function extractEntitiesAndUrls(
@@ -436,7 +458,8 @@ function formatSenderInfo(
       .filter(Boolean)
       .join(" ")
       .trim();
-    const senderName = fullName || (sender.username ? `@${sender.username}` : "User");
+    const senderName =
+      fullName || (sender.username ? `@${sender.username}` : "User");
     return {
       senderName,
       senderId: sender.id !== undefined ? sender.id.toString() : null,
@@ -473,6 +496,19 @@ function inputPeerToMarkedId(peer: Api.TypeInputPeer): string | null {
   }
   if (peer instanceof Api.InputPeerChannel && peer.channelId !== undefined) {
     return `-100${peer.channelId.toString()}`;
+  }
+  return null;
+}
+
+function entityToMarkedId(entity: Api.TypeEntity): string | null {
+  if (entity instanceof Api.Channel && entity.id !== undefined) {
+    return `-100${entity.id.toString()}`;
+  }
+  if (entity instanceof Api.Chat && entity.id !== undefined) {
+    return `-${entity.id.toString()}`;
+  }
+  if (entity instanceof Api.User && entity.id !== undefined) {
+    return entity.id.toString();
   }
   return null;
 }
@@ -637,6 +673,110 @@ async function resolvePeerByChatId(
 }
 
 /**
+ * READ-ONLY: Resolves a public Telegram @username (from t.me/<username>/...)
+ * to its marked numeric chatId so internal links open right inside the web app.
+ */
+export async function resolveReadOnlyUsername(
+  username: string
+): Promise<{ chatId: string; chatTitle: string }> {
+  const clean = username.replace(/^@/, "").trim();
+  const client = await getReadOnlyClient();
+  const entity = await client.getEntity(clean);
+  const chatId = entityToMarkedId(entity);
+  if (!chatId) {
+    throw new Error("Unable to resolve Telegram username.");
+  }
+
+  let chatTitle = clean;
+  if (entity instanceof Api.Channel || entity instanceof Api.Chat) {
+    chatTitle = entity.title || clean;
+  } else if (entity instanceof Api.User) {
+    chatTitle =
+      [entity.firstName, entity.lastName].filter(Boolean).join(" ") || clean;
+  }
+
+  return { chatId, chatTitle };
+}
+
+async function mapRawMessages(
+  rawMessages: Api.Message[],
+  chatTitle: string,
+  opts?: { lowerQuery?: string; targetDayStart?: number; targetDayEnd?: number }
+): Promise<ChatMessage[]> {
+  const seen = new Set<number>();
+  const messages: ChatMessage[] = [];
+  const lowerQuery = opts?.lowerQuery || "";
+  const targetDayStart = opts?.targetDayStart || 0;
+  const targetDayEnd = opts?.targetDayEnd || 0;
+
+  for (const msg of rawMessages) {
+    if (!msg || typeof msg.id !== "number" || seen.has(msg.id)) continue;
+    seen.add(msg.id);
+
+    if (targetDayStart > 0 && targetDayEnd > 0 && msg.date) {
+      if (msg.date < targetDayStart || msg.date > targetDayEnd) {
+        continue;
+      }
+    }
+
+    const text = typeof msg.message === "string" ? msg.message : "";
+    const meta = extractMediaMetadata(msg.media, msg.id);
+    if (!text.trim() && !meta.hasMedia) continue;
+
+    if (lowerQuery) {
+      const inText = text.toLowerCase().includes(lowerQuery);
+      const inFile = (meta.fileName || "").toLowerCase().includes(lowerQuery);
+      if (!inText && !inFile) {
+        const queryTokens = lowerQuery.split(/\s+/).filter(Boolean);
+        const tokenMatch = queryTokens.some(
+          (t) =>
+            text.toLowerCase().includes(t) ||
+            (meta.fileName || "").toLowerCase().includes(t)
+        );
+        if (!tokenMatch) continue;
+      }
+    }
+
+    let senderName = chatTitle;
+    let senderId: string | null = null;
+    try {
+      const sender = await msg.getSender();
+      const info = formatSenderInfo(sender, chatTitle);
+      senderName = info.senderName;
+      senderId = info.senderId;
+    } catch {
+      senderName = chatTitle;
+    }
+
+    const { entities, urls } = extractEntitiesAndUrls(text, msg.entities);
+    const buttons = extractInlineButtons(msg.replyMarkup);
+
+    messages.push({
+      id: msg.id,
+      text,
+      senderName,
+      senderId,
+      timestamp: msg.date
+        ? new Date(msg.date * 1000).toISOString()
+        : new Date().toISOString(),
+      urls,
+      entities,
+      buttons: buttons.length > 0 ? buttons : undefined,
+      hasMedia: meta.hasMedia,
+      mediaLabel: meta.mediaLabel,
+      mediaKind: meta.mediaKind,
+      fileName: meta.fileName,
+      mimeType: meta.mimeType,
+      fileSize: meta.fileSize,
+      isOutgoing: Boolean(msg.out),
+    });
+  }
+
+  messages.sort((a, b) => a.id - b.id);
+  return messages;
+}
+
+/**
  * READ-ONLY: Lists dialogs and official Telegram folders with a 15-second
  * shared cache + request deduplication to handle 1000+ concurrent users safely.
  */
@@ -735,8 +875,8 @@ export async function getReadOnlyDialogsAndFolders(
 }
 
 /**
- * READ-ONLY: Fetches recent messages or accurately searches by Sinhala/English
- * text (`searchQuery`) and/or exact date (`dateStr` in YYYY-MM-DD).
+ * READ-ONLY: Fetches recent messages, searches by text/date, OR jumps directly
+ * around a specific `aroundMessageId` (used for in-app t.me/... deep links).
  */
 export async function getReadOnlyMessages(
   chatId: string,
@@ -744,9 +884,10 @@ export async function getReadOnlyMessages(
   options?: {
     searchQuery?: string;
     dateStr?: string;
+    aroundMessageId?: number;
     forceRefresh?: boolean;
   }
-): Promise<{ chatTitle: string; messages: ChatMessage[] }> {
+): Promise<{ chatId: string; chatTitle: string; messages: ChatMessage[] }> {
   const normalizedId = chatId.trim();
   if (!isChatAllowed(normalizedId)) {
     throw new Error("CHAT_FORBIDDEN");
@@ -754,9 +895,13 @@ export async function getReadOnlyMessages(
 
   const searchQuery = options?.searchQuery?.trim() || "";
   const dateStr = options?.dateStr?.trim() || "";
+  const aroundMessageId =
+    options?.aroundMessageId && options.aroundMessageId > 0
+      ? options.aroundMessageId
+      : 0;
   const isSearchMode = Boolean(searchQuery || dateStr);
 
-  const cacheKey = `${normalizedId}:${limit}:${searchQuery}:${dateStr}`;
+  const cacheKey = `${normalizedId}:${limit}:${searchQuery}:${dateStr}:${aroundMessageId}`;
   const cache = getMessagesCache();
   const cached = cache.get(cacheKey);
   if (!options?.forceRefresh && cached && cached.expiresAt > Date.now()) {
@@ -767,104 +912,64 @@ export async function getReadOnlyMessages(
   const safeLimit = Math.min(Math.max(1, limit), 100);
   const { peer, chatTitle } = await resolvePeerByChatId(client, normalizedId);
 
-  const queryParams: {
-    limit: number;
-    search?: string;
-    offsetDate?: number;
-  } = {
-    limit: isSearchMode ? 100 : safeLimit,
-  };
-
-  if (searchQuery) {
-    queryParams.search = searchQuery;
-  }
-
+  let rawMessages: Api.Message[] = [];
   let targetDayStart = 0;
   let targetDayEnd = 0;
-  if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    // Parse YYYY-MM-DD covering full UTC/local margin, then filter accurately
-    const startUtc = Date.parse(`${dateStr}T00:00:00Z`);
-    const endUtc = Date.parse(`${dateStr}T23:59:59Z`);
-    if (Number.isFinite(startUtc) && Number.isFinite(endUtc)) {
-      // Shift window slightly to account for Sri Lanka (+05:30) / local timezones
-      targetDayStart = Math.floor(startUtc / 1000) - 6 * 3600;
-      targetDayEnd = Math.floor(endUtc / 1000) + 6 * 3600;
-      queryParams.offsetDate = targetDayEnd;
+
+  if (aroundMessageId > 0) {
+    // Jump directly to a specific message ID (plus surrounding context)
+    const [exactMsgs, contextMsgs] = await Promise.all([
+      client.getMessages(peer, { ids: [aroundMessageId] }),
+      client.getMessages(peer, {
+        limit: 30,
+        offsetId: aroundMessageId + 15,
+      }),
+    ]);
+
+    for (const m of exactMsgs ?? []) {
+      if (m instanceof Api.Message) rawMessages.push(m);
     }
-  }
+    for (const m of contextMsgs ?? []) {
+      if (m instanceof Api.Message) rawMessages.push(m);
+    }
+  } else {
+    const queryParams: {
+      limit: number;
+      search?: string;
+      offsetDate?: number;
+    } = {
+      limit: isSearchMode ? 100 : safeLimit,
+    };
 
-  const rawMessages = await client.getMessages(peer, queryParams);
-  const messages: ChatMessage[] = [];
-  const lowerQuery = searchQuery.toLowerCase();
+    if (searchQuery) {
+      queryParams.search = searchQuery;
+    }
 
-  for (const msg of rawMessages) {
-    if (!msg || typeof msg.id !== "number") continue;
-
-    if (targetDayStart > 0 && targetDayEnd > 0 && msg.date) {
-      if (msg.date < targetDayStart || msg.date > targetDayEnd) {
-        continue;
+    if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      const startUtc = Date.parse(`${dateStr}T00:00:00Z`);
+      const endUtc = Date.parse(`${dateStr}T23:59:59Z`);
+      if (Number.isFinite(startUtc) && Number.isFinite(endUtc)) {
+        targetDayStart = Math.floor(startUtc / 1000) - 6 * 3600;
+        targetDayEnd = Math.floor(endUtc / 1000) + 6 * 3600;
+        queryParams.offsetDate = targetDayEnd;
       }
     }
 
-    const text = typeof msg.message === "string" ? msg.message : "";
-    const meta = extractMediaMetadata(msg.media, msg.id);
-    if (!text.trim() && !meta.hasMedia) continue;
-
-    // Extra accuracy check when searching text (matches text or filename)
-    if (lowerQuery) {
-      const inText = text.toLowerCase().includes(lowerQuery);
-      const inFile = (meta.fileName || "").toLowerCase().includes(lowerQuery);
-      if (!inText && !inFile) {
-        // Keep Telegram's own fuzzy/word-stem matches if text has tokens,
-        // otherwise skip unrelated items
-        const queryTokens = lowerQuery.split(/\s+/).filter(Boolean);
-        const tokenMatch = queryTokens.some(
-          (t) =>
-            text.toLowerCase().includes(t) ||
-            (meta.fileName || "").toLowerCase().includes(t)
-        );
-        if (!tokenMatch) continue;
-      }
+    const fetched = await client.getMessages(peer, queryParams);
+    for (const m of fetched ?? []) {
+      if (m instanceof Api.Message) rawMessages.push(m);
     }
-
-    let senderName = chatTitle;
-    let senderId: string | null = null;
-    try {
-      const sender = await msg.getSender();
-      const info = formatSenderInfo(sender, chatTitle);
-      senderName = info.senderName;
-      senderId = info.senderId;
-    } catch {
-      senderName = chatTitle;
-    }
-
-    const { entities, urls } = extractEntitiesAndUrls(text, msg.entities);
-
-    messages.push({
-      id: msg.id,
-      text,
-      senderName,
-      senderId,
-      timestamp: msg.date
-        ? new Date(msg.date * 1000).toISOString()
-        : new Date().toISOString(),
-      urls,
-      entities,
-      hasMedia: meta.hasMedia,
-      mediaLabel: meta.mediaLabel,
-      mediaKind: meta.mediaKind,
-      fileName: meta.fileName,
-      mimeType: meta.mimeType,
-      fileSize: meta.fileSize,
-      isOutgoing: Boolean(msg.out),
-    });
   }
 
-  messages.reverse();
+  const messages = await mapRawMessages(rawMessages, chatTitle, {
+    lowerQuery: searchQuery.toLowerCase(),
+    targetDayStart,
+    targetDayEnd,
+  });
 
-  const result = { chatTitle, messages };
+  const result = { chatId: normalizedId, chatTitle, messages };
   cache.set(cacheKey, { value: result, expiresAt: Date.now() + MESSAGES_TTL_MS });
-  if (cache.size > 120) {
+  if (cache.size > 150) {
     const oldestKey = cache.keys().next().value;
     if (oldestKey) cache.delete(oldestKey);
   }
@@ -977,8 +1082,7 @@ export async function downloadReadOnlyAvatar(
 }
 
 /**
- * READ-ONLY: Fetches channel/group/user details (bio, username, member count)
- * for the Telegram-style Chat Info drawer.
+ * READ-ONLY: Fetches channel/group/user details (bio, username, member count).
  */
 export async function getReadOnlyChatInfo(
   chatId: string

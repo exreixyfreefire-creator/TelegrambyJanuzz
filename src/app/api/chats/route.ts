@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { AUTH_COOKIE_NAME, parseAndVerifySessionToken } from "@/lib/auth";
-import { recordSessionActivity } from "@/lib/analytics";
+import { extractClientIp, recordSessionActivity } from "@/lib/analytics";
 import { getReadOnlyDialogsAndFolders } from "@/lib/telegram";
 import { isWhitelistActive } from "@/lib/whitelist";
 import type { ChatsApiResponse } from "@/types/telegram";
@@ -9,9 +9,6 @@ import type { ChatsApiResponse } from "@/types/telegram";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/**
- * STRICT READ-ONLY ENDPOINT: GET /api/chats
- */
 export async function GET(request: NextRequest) {
   const cookieStore = await cookies();
   const token = cookieStore.get(AUTH_COOKIE_NAME)?.value;
@@ -26,6 +23,10 @@ export async function GET(request: NextRequest) {
 
   recordSessionActivity(session.sessionId, {
     userAgent: request.headers.get("user-agent") ?? "",
+    ip: extractClientIp(
+      request.headers.get("x-forwarded-for"),
+      request.headers.get("x-real-ip")
+    ),
   });
 
   const { searchParams } = new URL(request.url);

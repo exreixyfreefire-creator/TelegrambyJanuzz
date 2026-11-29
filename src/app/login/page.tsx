@@ -1,11 +1,20 @@
-import { Eye, Send } from "lucide-react";
+import Link from "next/link";
+import { BarChart3, Eye, Send } from "lucide-react";
 import { LoginForm } from "@/components/LoginForm";
 import { ThemeSwitcher } from "@/components/ThemeProvider";
 
 export default function LoginPage() {
   return (
     <main className="tg-chat-canvas relative flex min-h-screen items-center justify-center p-4">
-      <div className="absolute right-4 top-4">
+      {/* Top-right controls: View Logs button + Light/Dark/System Theme Switcher */}
+      <div className="absolute right-4 top-4 flex items-center gap-2">
+        <Link
+          href="/admin/analytics"
+          className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3 text-xs font-semibold text-slate-700 shadow-sm backdrop-blur-sm transition hover:border-[#3390ec] hover:text-[#3390ec] dark:border-white/10 dark:bg-[#17212b]/90 dark:text-slate-200 dark:hover:border-[#3390ec] dark:hover:text-[#6ab3f3]"
+        >
+          <BarChart3 className="h-3.5 w-3.5" />
+          <span>View Logs</span>
+        </Link>
         <ThemeSwitcher />
       </div>
 

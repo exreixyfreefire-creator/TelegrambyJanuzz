@@ -34,6 +34,11 @@ export interface MessageEntitySpan {
   url?: string;
 }
 
+export interface InlineUrlButton {
+  text: string;
+  url: string;
+}
+
 export type MediaKind =
   | "photo"
   | "document"
@@ -52,6 +57,7 @@ export interface ChatMessage {
   timestamp: string;
   urls: EmbeddedUrl[];
   entities: MessageEntitySpan[];
+  buttons?: InlineUrlButton[];
   hasMedia: boolean;
   mediaLabel: string | null;
   mediaKind: MediaKind;

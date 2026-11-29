@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowDown,
   ArrowLeft,
   BadgeCheck,
   Calendar,
@@ -29,7 +30,11 @@ import {
   X,
 } from "lucide-react";
 import { lockSession } from "@/app/actions/auth";
-import { LinkifiedText } from "@/components/LinkifiedText";
+import {
+  LinkifiedText,
+  parseTelegramInternalLink,
+  type TelegramLinkTarget,
+} from "@/components/LinkifiedText";
 import { MessageAttachment } from "@/components/MessageAttachment";
 import { ChatListSkeleton, MessageListSkeleton } from "@/components/Skeletons";
 import { TelegramAvatar } from "@/components/TelegramAvatar";
@@ -178,6 +183,15 @@ export function TelegramReadOnlyClient() {
   const [isSearchResultsMode, setIsSearchResultsMode] = useState(false);
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
 
+  // In-app Telegram deep-link jump state (e.g. t.me/c/3418838028/399)
+  const [jumpedMessageId, setJumpedMessageId] = useState<number | null>(null);
+  const [pendingJumpRequest, setPendingJumpRequest] = useState<{
+    chatId?: string;
+    username?: string;
+    messageId?: number;
+    nonce: number;
+  } | null>(null);
+
   // Chat info drawer
   const [infoOpen, setInfoOpen] = useState(false);
   const [chatInfo, setChatInfo] = useState<ChatDetailsInfo | null>(null);
@@ -257,8 +271,14 @@ export function TelegramReadOnlyClient() {
 
   const fetchMessages = useCallback(
     async (
-      chatId: string,
-      opts?: { q?: string; date?: string; forceRefresh?: boolean }
+      chatId: string | null,
+      opts?: {
+        username?: string;
+        q?: string;
+        date?: string;
+        aroundMessageId?: number;
+        forceRefresh?: boolean;
+      }
     ) => {
       if (chatId === JANUZZ_CHAT_ID) {
         const q = opts?.q?.trim().toLowerCase() || "";
@@ -279,9 +299,14 @@ export function TelegramReadOnlyClient() {
       setMessagesLoading(true);
       setMessagesError(null);
       try {
-        const params = new URLSearchParams({ chatId, limit: "50" });
+        const params = new URLSearchParams({ limit: "50" });
+        if (chatId) params.set("chatId", chatId);
+        if (opts?.username) params.set("username", opts.username);
         if (opts?.q?.trim()) params.set("q", opts.q.trim());
         if (opts?.date?.trim()) params.set("date", opts.date.trim());
+        if (opts?.aroundMessageId && opts.aroundMessageId > 0) {
+          params.set("aroundMessageId", String(opts.aroundMessageId));
+        }
         if (opts?.forceRefresh) params.set("refresh", "1");
 
         const res = await fetch(`/api/messages?${params.toString()}`, {
@@ -301,10 +326,16 @@ export function TelegramReadOnlyClient() {
           throw new Error(data.error || "Failed to load messages.");
         }
 
+        if (data.chatId && data.chatId !== selectedChatId) {
+          setSelectedChatId(data.chatId);
+        }
+
         setMessages(data.messages);
         setActiveChatTitle(data.chatTitle);
         setIsSearchResultsMode(Boolean(data.isSearchMode));
-        setActiveMatchIndex(data.messages.length > 0 ? data.messages.length - 1 : 0);
+        setActiveMatchIndex(
+          data.messages.length > 0 ? data.messages.length - 1 : 0
+        );
       } catch (err) {
         setMessages([]);
         setMessagesError(
@@ -314,7 +345,7 @@ export function TelegramReadOnlyClient() {
         setMessagesLoading(false);
       }
     },
-    []
+    [selectedChatId]
   );
 
   const fetchChatInfo = useCallback(async (chatId: string) => {
@@ -352,32 +383,104 @@ export function TelegramReadOnlyClient() {
     void fetchChats(false);
   }, [fetchChats]);
 
+  // Normal chat load / search load (skipped while an explicit jump request is driving fetch)
   useEffect(() => {
+    if (pendingJumpRequest) return;
     if (!selectedChatId) return;
     void fetchMessages(selectedChatId, {
       q: activeSearchQuery,
       date: activeSearchDate,
     });
-  }, [selectedChatId, activeSearchQuery, activeSearchDate, fetchMessages]);
+  }, [
+    selectedChatId,
+    activeSearchQuery,
+    activeSearchDate,
+    pendingJumpRequest,
+    fetchMessages,
+  ]);
+
+  // Handle in-app Telegram deep-link jump (t.me/c/... or t.me/<username>/...)
+  useEffect(() => {
+    if (!pendingJumpRequest) return;
+    const req = pendingJumpRequest;
+
+    const runJump = async () => {
+      await fetchMessages(req.chatId ?? null, {
+        username: req.username,
+        aroundMessageId: req.messageId,
+      });
+      setJumpedMessageId(req.messageId ?? null);
+      setPendingJumpRequest(null);
+    };
+
+    void runJump();
+  }, [pendingJumpRequest, fetchMessages]);
 
   useEffect(() => {
     if (!infoOpen || !selectedChatId) return;
     void fetchChatInfo(selectedChatId);
   }, [infoOpen, selectedChatId, fetchChatInfo]);
 
-  // Auto-scroll to bottom on normal chat load; scroll to active match in search mode
+  // Scroll behavior: jumped message -> search match -> latest bottom
   useEffect(() => {
     if (messagesLoading || messages.length === 0) return;
+
+    if (jumpedMessageId) {
+      const node = messageRefs.current.get(jumpedMessageId);
+      if (node) {
+        node.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+    }
+
     if (isSearchResultsMode) {
       const targetMsg = messages[activeMatchIndex];
       if (targetMsg) {
         const node = messageRefs.current.get(targetMsg.id);
         node?.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
       }
-    } else {
-      messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
     }
-  }, [messagesLoading, messages, isSearchResultsMode, activeMatchIndex]);
+
+    messagesEndRef.current?.scrollIntoView({ behavior: "auto" });
+  }, [
+    messagesLoading,
+    messages,
+    isSearchResultsMode,
+    activeMatchIndex,
+    jumpedMessageId,
+  ]);
+
+  const handleTelegramLinkClick = useCallback((target: TelegramLinkTarget) => {
+    setMobileChatOpen(true);
+    setInfoOpen(false);
+    setChatSearchOpen(false);
+    setChatSearchInput("");
+    setChatDateInput("");
+    setActiveSearchQuery("");
+    setActiveSearchDate("");
+    setIsSearchResultsMode(false);
+    setChatInfo(null);
+
+    if (target.chatId) {
+      setSelectedChatId(target.chatId);
+    }
+
+    setPendingJumpRequest({
+      chatId: target.chatId,
+      username: target.username,
+      messageId: target.messageId,
+      nonce: Date.now(),
+    });
+  }, []);
+
+  const handleBackToLatest = () => {
+    setJumpedMessageId(null);
+    setPendingJumpRequest(null);
+    if (selectedChatId) {
+      void fetchMessages(selectedChatId, { forceRefresh: false });
+    }
+  };
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
@@ -387,6 +490,7 @@ export function TelegramReadOnlyClient() {
         await fetchMessages(selectedChatId, {
           q: activeSearchQuery,
           date: activeSearchDate,
+          aroundMessageId: jumpedMessageId ?? undefined,
           forceRefresh: true,
         });
       }
@@ -396,6 +500,8 @@ export function TelegramReadOnlyClient() {
   };
 
   const handleSelectChat = (chatId: string) => {
+    setJumpedMessageId(null);
+    setPendingJumpRequest(null);
     setSelectedChatId(chatId);
     setMobileChatOpen(true);
     setChatSearchOpen(false);
@@ -409,6 +515,8 @@ export function TelegramReadOnlyClient() {
 
   const handleRunChatSearch = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    setJumpedMessageId(null);
+    setPendingJumpRequest(null);
     setActiveSearchQuery(chatSearchInput.trim());
     setActiveSearchDate(chatDateInput.trim());
   };
@@ -442,7 +550,6 @@ export function TelegramReadOnlyClient() {
     }
   };
 
-  // Combine JaNuzz pinned announcement above all pinned Telegram chats
   const allChatsWithPinnedAnnouncement = useMemo(
     () => [JANUZZ_CHAT_DIALOG, ...chats],
     [chats]
@@ -472,12 +579,31 @@ export function TelegramReadOnlyClient() {
     );
   }, [folderChats, sidebarSearch]);
 
-  const selectedChat = useMemo(
-    () =>
-      allChatsWithPinnedAnnouncement.find((c) => c.id === selectedChatId) ??
-      null,
-    [allChatsWithPinnedAnnouncement, selectedChatId]
-  );
+  const selectedChat = useMemo(() => {
+    const found = allChatsWithPinnedAnnouncement.find(
+      (c) => c.id === selectedChatId
+    );
+    if (found) return found;
+    // If jumped via t.me link to a chat outside the initial 120 dialogs list
+    if (selectedChatId && activeChatTitle) {
+      return {
+        id: selectedChatId,
+        title: activeChatTitle,
+        type: selectedChatId.startsWith("-100")
+          ? ("channel" as ChatType)
+          : ("group" as ChatType),
+        unreadCount: 0,
+        lastMessage: "",
+        lastMessageDate: null,
+        isPinned: false,
+        isArchived: false,
+        isMuted: false,
+        isBot: false,
+        isContact: false,
+      };
+    }
+    return null;
+  }, [allChatsWithPinnedAnnouncement, selectedChatId, activeChatTitle]);
 
   const isGroupOrChannel =
     selectedChat?.type === "group" || selectedChat?.type === "channel";
@@ -539,7 +665,7 @@ export function TelegramReadOnlyClient() {
 
       {/* Main Split Telegram Layout */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Sidebar: Search + Scrollable Telegram Folders + Chat List */}
+        {/* Left Sidebar */}
         <aside
           className={`flex w-full flex-col border-r border-slate-200 bg-white dark:border-[#232e3c] dark:bg-[#17212b] md:w-[340px] md:shrink-0 lg:w-[380px] ${
             mobileChatOpen ? "hidden md:flex" : "flex"
@@ -575,7 +701,7 @@ export function TelegramReadOnlyClient() {
             )}
           </div>
 
-          {/* Official Telegram Folder Tabs with Left/Right Scroll Arrows & Wheel Support */}
+          {/* Official Telegram Folder Tabs */}
           {!chatsLoading && folders.length > 0 && (
             <div className="relative flex items-center border-b border-slate-200 dark:border-[#232e3c]">
               {canScrollLeft && (
@@ -671,7 +797,7 @@ export function TelegramReadOnlyClient() {
             </div>
           )}
 
-          {/* Scrollable Dialog List */}
+          {/* Dialog List */}
           <div className="min-h-0 flex-1 overflow-y-auto">
             {chatsLoading ? (
               <ChatListSkeleton />
@@ -782,13 +908,13 @@ export function TelegramReadOnlyClient() {
           </div>
         </aside>
 
-        {/* Center Pane: Authentic Telegram Chat View */}
+        {/* Center Pane: Chat View */}
         <section
-          className={`flex min-w-0 flex-1 flex-col ${
+          className={`relative flex min-w-0 flex-1 flex-col ${
             mobileChatOpen ? "flex" : "hidden md:flex"
           }`}
         >
-          {/* Active Chat Header (Click title to open Telegram Chat Info Drawer) */}
+          {/* Active Chat Header */}
           <div className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 bg-white px-3 dark:border-[#232e3c] dark:bg-[#17212b] md:px-5">
             {selectedChat ? (
               <>
@@ -839,7 +965,6 @@ export function TelegramReadOnlyClient() {
                   </button>
                 </div>
 
-                {/* Chat Action Icons (In-Chat Search + Info Drawer) */}
                 <div className="flex shrink-0 items-center gap-1">
                   <button
                     type="button"
@@ -877,7 +1002,7 @@ export function TelegramReadOnlyClient() {
             )}
           </div>
 
-          {/* In-Chat Search Bar (Sinhala & English + Date Picker + Accurate Result Arrows) */}
+          {/* In-Chat Search Bar */}
           {chatSearchOpen && selectedChat && (
             <form
               onSubmit={handleRunChatSearch}
@@ -954,7 +1079,7 @@ export function TelegramReadOnlyClient() {
             </form>
           )}
 
-          {/* Telegram Chat Timeline with Wallpaper */}
+          {/* Chat Timeline */}
           <div className="tg-chat-canvas min-h-0 flex-1 overflow-y-auto">
             {!selectedChatId ? (
               <div className="flex h-full flex-col items-center justify-center p-6 text-center">
@@ -1025,8 +1150,9 @@ export function TelegramReadOnlyClient() {
                       showDateDivider ||
                       prevMsg.senderName !== msg.senderName ||
                       prevMsg.isOutgoing);
-                  const isFocusedMatch =
-                    isSearchResultsMode && index === activeMatchIndex;
+                  const isFocused =
+                    (isSearchResultsMode && index === activeMatchIndex) ||
+                    jumpedMessageId === msg.id;
 
                   return (
                     <div
@@ -1049,12 +1175,13 @@ export function TelegramReadOnlyClient() {
                           msg.isOutgoing ? "justify-end" : "justify-start"
                         }`}
                       >
-                        {/* Sender DP inside groups/channels (just like real Telegram) */}
                         {!msg.isOutgoing && isGroupOrChannel && (
                           <div className="w-8 shrink-0">
                             {showSender && (
                               <TelegramAvatar
-                                entityId={msg.senderId || selectedChat?.id || null}
+                                entityId={
+                                  msg.senderId || selectedChat?.id || null
+                                }
                                 title={msg.senderName}
                                 size="sm"
                               />
@@ -1068,7 +1195,7 @@ export function TelegramReadOnlyClient() {
                               ? "rounded-br-sm bg-[#effdde] text-slate-900 dark:bg-[#2b5278] dark:text-white"
                               : "rounded-bl-sm bg-white text-slate-900 dark:bg-[#182533] dark:text-[#f5f5f5]"
                           } ${
-                            isFocusedMatch
+                            isFocused
                               ? "ring-2 ring-[#3390ec] ring-offset-2 ring-offset-transparent"
                               : ""
                           }`}
@@ -1096,7 +1223,39 @@ export function TelegramReadOnlyClient() {
                             entities={msg.entities}
                             isOutgoing={msg.isOutgoing}
                             highlightQuery={activeSearchQuery}
+                            onTelegramLinkClick={handleTelegramLinkClick}
                           />
+
+                          {msg.buttons && msg.buttons.length > 0 && (
+                            <div className="mt-2.5 flex flex-col gap-1.5">
+                              {msg.buttons.map((btn, bIdx) => {
+                                const tgTarget = parseTelegramInternalLink(btn.url);
+                                if (tgTarget) {
+                                  return (
+                                    <button
+                                      key={`${btn.url}-${bIdx}`}
+                                      type="button"
+                                      onClick={() => handleTelegramLinkClick(tgTarget)}
+                                      className="flex w-full items-center justify-center rounded-xl border border-[#3390ec]/30 bg-[#3390ec]/10 px-3 py-2 text-xs font-semibold text-[#2481cc] transition hover:bg-[#3390ec]/20 dark:text-[#7cc4ff]"
+                                    >
+                                      {btn.text}
+                                    </button>
+                                  );
+                                }
+                                return (
+                                  <a
+                                    key={`${btn.url}-${bIdx}`}
+                                    href={btn.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="flex w-full items-center justify-center rounded-xl border border-[#3390ec]/30 bg-[#3390ec]/10 px-3 py-2 text-xs font-semibold text-[#2481cc] transition hover:bg-[#3390ec]/20 dark:text-[#7cc4ff]"
+                                  >
+                                    {btn.text}
+                                  </a>
+                                );
+                              })}
+                            </div>
+                          )}
 
                           {selectedChat?.isSystemAnnouncement && (
                             <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-200/70 pt-2.5 dark:border-white/10">
@@ -1136,7 +1295,21 @@ export function TelegramReadOnlyClient() {
             )}
           </div>
 
-          {/* Slim Read-Only Footer (No Message Input Box) */}
+          {/* Floating "Back to Latest Messages" pill when viewing a deep-linked older message */}
+          {jumpedMessageId && !messagesLoading && (
+            <div className="pointer-events-none absolute bottom-14 right-4 z-20">
+              <button
+                type="button"
+                onClick={handleBackToLatest}
+                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-[#3390ec] px-3.5 py-2 text-xs font-semibold text-white shadow-lg transition hover:bg-[#2481cc]"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+                <span>Latest Messages</span>
+              </button>
+            </div>
+          )}
+
+          {/* Slim Read-Only Footer */}
           <footer className="flex h-11 shrink-0 items-center justify-center gap-2 border-t border-slate-200 bg-white px-4 text-center text-xs font-medium text-slate-500 dark:border-[#232e3c] dark:bg-[#17212b] dark:text-slate-400">
             <Eye className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-400" />
             <span>
@@ -1145,7 +1318,7 @@ export function TelegramReadOnlyClient() {
           </footer>
         </section>
 
-        {/* Right Drawer: Telegram Channel / Group / Chat Info */}
+        {/* Right Drawer: Chat Info */}
         {infoOpen && selectedChat && (
           <aside className="fixed inset-0 top-14 z-30 flex flex-col border-l border-slate-200 bg-white dark:border-[#232e3c] dark:bg-[#17212b] lg:static lg:w-[320px] lg:shrink-0">
             <div className="flex h-14 shrink-0 items-center justify-between border-b border-slate-200 px-4 dark:border-[#232e3c]">
@@ -1216,14 +1389,9 @@ export function TelegramReadOnlyClient() {
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                       Username
                     </p>
-                    <a
-                      href={`https://t.me/${chatInfo.username}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-0.5 block text-sm font-medium text-[#3390ec] hover:underline"
-                    >
+                    <p className="mt-0.5 text-sm font-medium text-[#3390ec]">
                       @{chatInfo.username}
-                    </a>
+                    </p>
                   </div>
                 )}
 
@@ -1232,7 +1400,10 @@ export function TelegramReadOnlyClient() {
                     <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                       Description
                     </p>
-                    <LinkifiedText text={chatInfo.about} />
+                    <LinkifiedText
+                      text={chatInfo.about}
+                      onTelegramLinkClick={handleTelegramLinkClick}
+                    />
                   </div>
                 )}
 
@@ -1261,7 +1432,7 @@ export function TelegramReadOnlyClient() {
         )}
       </div>
 
-      {/* Full-Screen Photo Lightbox Modal with Save to Gallery */}
+      {/* Full-Screen Photo Lightbox */}
       {lightbox && (
         <div
           className="fixed inset-0 z-50 flex flex-col bg-black/92 backdrop-blur-sm"
