@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "app.railway.up.telegrambyjanuzz_production.twa",
+        "sha256_cert_fingerprints": ["FA:E4:0C:CF:95:AB:E6:E4:04:B4:AF:86:65:B9:B1:0F:AA:FD:30:F3:7B:77:13:D0:78:D1:20:FD:60:59:4F:E3"]
+      }
+    }]
