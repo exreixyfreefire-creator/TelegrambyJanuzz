@@ -500,7 +500,7 @@ function inputPeerToMarkedId(peer: Api.TypeInputPeer): string | null {
   return null;
 }
 
-function entityToMarkedId(entity: Api.TypeEntity): string | null {
+function entityToMarkedId(entity: unknown): string | null {
   if (entity instanceof Api.Channel && entity.id !== undefined) {
     return `-100${entity.id.toString()}`;
   }
@@ -1050,7 +1050,7 @@ export async function downloadReadOnlyAvatar(
 
   try {
     const client = await getReadOnlyClient();
-    let entity: Api.TypeEntityLike;
+    let entity: unknownLike;
     try {
       const resolved = await resolvePeerByChatId(client, normalizedId);
       entity = resolved.peer;
