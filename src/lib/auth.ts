@@ -1,10 +1,10 @@
 export const AUTH_COOKIE_NAME = "tg_ro_session";
 export const PIN_PENDING_COOKIE_NAME = "tg_ro_pin_pending";
 export const AUTH_COOKIE_MAX_AGE = 60 * 60 * 24 * 7; // 7 days
-export const PIN_PENDING_MAX_AGE = 60 * 10; // 10 minutes to finish onboarding form
+export const PIN_PENDING_MAX_AGE = 60 * 10; // 10 minutes to finish onboarding
 
 const SESSION_CONTEXT = "tg-readonly-proxy-v2";
-const PENDING_CONTEXT = "tg-readonly-pending-v1";
+const PENDING_CONTEXT = "tg-readonly-pending-v2";
 
 function toHex(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -36,6 +36,14 @@ export function constantTimeEqual(a: string, b: string): boolean {
   }
 
   return diff === 0;
+}
+
+function getSigningSecret(): string | null {
+  const secret =
+    process.env.APP_ACCESS_PIN?.trim() ||
+    process.env.TELEGRAM_API_HASH?.trim() ||
+    "";
+  return secret.length > 0 ? secret : null;
 }
 
 async function computeHmac(
@@ -70,41 +78,53 @@ export function verifyPinInput(submittedPin: string): boolean {
   return constantTimeEqual(submittedPin, configuredPin);
 }
 
-export async function createPendingPinToken(): Promise<string> {
-  const configuredPin = getConfiguredPin();
-  if (!configuredPin) {
-    throw new Error("APP_ACCESS_PIN is not configured.");
+/**
+ * Signed short-lived cookie proving the user verified their WhatsApp OTP
+ * and carrying their verified phone number into the /onboarding page.
+ */
+export async function createPendingOnboardingToken(
+  verifiedPhoneDigits: string
+): Promise<string> {
+  const secret = getSigningSecret();
+  if (!secret) {
+    throw new Error("Signing secret (APP_ACCESS_PIN) is not configured.");
   }
   const expiresAt = Math.floor(Date.now() / 1000) + PIN_PENDING_MAX_AGE;
-  const payload = `p1.${expiresAt}`;
-  const sig = await computeHmac(payload, configuredPin, PENDING_CONTEXT);
+  const payload = `p2.${verifiedPhoneDigits}.${expiresAt}`;
+  const sig = await computeHmac(payload, secret, PENDING_CONTEXT);
   return `${payload}.${sig}`;
 }
 
-export async function verifyPendingPinToken(
+export async function parsePendingOnboardingToken(
   token: string | undefined | null
-): Promise<boolean> {
-  if (!token) return false;
-  const configuredPin = getConfiguredPin();
-  if (!configuredPin) return false;
+): Promise<{ verifiedPhone: string; expiresAt: number } | null> {
+  if (!token) return null;
+  const secret = getSigningSecret();
+  if (!secret) return null;
 
   const parts = token.split(".");
-  if (parts.length !== 3) return false;
+  if (parts.length !== 4) return null;
 
-  const [version, expiresAtRaw, providedSig] = parts;
-  if (version !== "p1" || !expiresAtRaw || !providedSig) return false;
+  const [version, verifiedPhone, expiresAtRaw, providedSig] = parts;
+  if (version !== "p2" || !verifiedPhone || !expiresAtRaw || !providedSig) {
+    return null;
+  }
 
   const expiresAt = Number.parseInt(expiresAtRaw, 10);
   if (!Number.isFinite(expiresAt) || expiresAt <= Math.floor(Date.now() / 1000)) {
-    return false;
+    return null;
   }
 
   const expectedSig = await computeHmac(
-    `${version}.${expiresAtRaw}`,
-    configuredPin,
+    `${version}.${verifiedPhone}.${expiresAtRaw}`,
+    secret,
     PENDING_CONTEXT
   );
-  return constantTimeEqual(providedSig, expectedSig);
+  if (!constantTimeEqual(providedSig, expectedSig)) {
+    return null;
+  }
+
+  return { verifiedPhone, expiresAt };
 }
 
 export interface VerifiedSession {
@@ -116,15 +136,15 @@ export async function createSessionToken(): Promise<{
   token: string;
   sessionId: string;
 }> {
-  const configuredPin = getConfiguredPin();
-  if (!configuredPin) {
-    throw new Error("APP_ACCESS_PIN is not configured in environment variables.");
+  const secret = getSigningSecret();
+  if (!secret) {
+    throw new Error("Signing secret (APP_ACCESS_PIN) is not configured.");
   }
 
   const sessionId = generateSessionId();
   const expiresAt = Math.floor(Date.now() / 1000) + AUTH_COOKIE_MAX_AGE;
   const payload = `v2.${sessionId}.${expiresAt}`;
-  const signature = await computeHmac(payload, configuredPin, SESSION_CONTEXT);
+  const signature = await computeHmac(payload, secret, SESSION_CONTEXT);
   return {
     token: `${payload}.${signature}`,
     sessionId,
@@ -136,8 +156,8 @@ export async function parseAndVerifySessionToken(
 ): Promise<VerifiedSession | null> {
   if (!token) return null;
 
-  const configuredPin = getConfiguredPin();
-  if (!configuredPin) return null;
+  const secret = getSigningSecret();
+  if (!secret) return null;
 
   const parts = token.split(".");
   if (parts.length !== 4) return null;
@@ -149,11 +169,11 @@ export async function parseAndVerifySessionToken(
 
   const expiresAt = Number.parseInt(expiresAtRaw, 10);
   if (!Number.isFinite(expiresAt) || expiresAt <= Math.floor(Date.now() / 1000)) {
-    return false ? null : null;
+    return null;
   }
 
   const payload = `${version}.${sessionId}.${expiresAtRaw}`;
-  const expectedSig = await computeHmac(payload, configuredPin, SESSION_CONTEXT);
+  const expectedSig = await computeHmac(payload, secret, SESSION_CONTEXT);
   if (!constantTimeEqual(providedSig, expectedSig)) {
     return null;
   }

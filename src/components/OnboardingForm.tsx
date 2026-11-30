@@ -4,8 +4,8 @@ import { useActionState } from "react";
 import {
   AlertCircle,
   ArrowRight,
+  CheckCircle2,
   MapPin,
-  Phone,
   Smartphone,
   User,
 } from "lucide-react";
@@ -13,7 +13,7 @@ import { completeOnboarding, type LoginActionState } from "@/app/actions/auth";
 
 const initialState: LoginActionState = { error: null };
 
-export function OnboardingForm() {
+export function OnboardingForm({ verifiedPhone }: { verifiedPhone: string }) {
   const [state, formAction, isPending] = useActionState(
     completeOnboarding,
     initialState
@@ -21,6 +21,14 @@ export function OnboardingForm() {
 
   return (
     <form action={formAction} className="space-y-4">
+      <div className="flex items-center justify-between rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+        <span className="flex items-center gap-2 font-medium">
+          <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+          <span>Verified WhatsApp</span>
+        </span>
+        <span className="font-mono font-semibold">{verifiedPhone}</span>
+      </div>
+
       <div>
         <label
           htmlFor="fullName"
@@ -82,27 +90,6 @@ export function OnboardingForm() {
             required
             minLength={2}
             placeholder="e.g. Kandy / Colombo / Galle"
-            disabled={isPending}
-            className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-10 pr-4 text-sm text-slate-900 placeholder-slate-400 outline-none transition focus:border-[#3390ec] focus:bg-white focus:ring-2 focus:ring-[#3390ec]/20 dark:border-[#232e3c] dark:bg-[#0e1621] dark:text-slate-100"
-          />
-        </div>
-      </div>
-
-      <div>
-        <label
-          htmlFor="phone"
-          className="mb-1.5 block text-xs font-semibold text-slate-600 dark:text-slate-300"
-        >
-          Phone Number{" "}
-          <span className="font-normal text-slate-400">(Optional)</span>
-        </label>
-        <div className="relative">
-          <Phone className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-          <input
-            id="phone"
-            name="phone"
-            type="tel"
-            placeholder="e.g. 07X XXX XXXX (Optional)"
             disabled={isPending}
             className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-10 pr-4 text-sm text-slate-900 placeholder-slate-400 outline-none transition focus:border-[#3390ec] focus:bg-white focus:ring-2 focus:ring-[#3390ec]/20 dark:border-[#232e3c] dark:bg-[#0e1621] dark:text-slate-100"
           />

@@ -6,7 +6,6 @@ import { ThemeSwitcher } from "@/components/ThemeProvider";
 export default function LoginPage() {
   return (
     <main className="tg-chat-canvas relative flex min-h-screen items-center justify-center p-4">
-      {/* Top-right controls: View Logs button + Light/Dark/System Theme Switcher */}
       <div className="absolute right-4 top-4 flex items-center gap-2">
         <Link
           href="/admin/analytics"
@@ -33,8 +32,8 @@ export default function LoginPage() {
             Telegram By JaNuzz
           </h1>
           <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400">
-            Enter the secret access code to open free education groups, channels,
-            and chats in read-only mode.
+            Verify your WhatsApp number to access free education groups,
+            channels, and chats in read-only mode.
           </p>
         </div>
 

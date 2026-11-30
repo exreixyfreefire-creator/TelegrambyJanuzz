@@ -3,10 +3,11 @@ import { redirect } from "next/navigation";
 import { Send, UserCheck } from "lucide-react";
 import {
   AUTH_COOKIE_NAME,
+  parsePendingOnboardingToken,
   PIN_PENDING_COOKIE_NAME,
-  verifyPendingPinToken,
   verifySessionToken,
 } from "@/lib/auth";
+import { formatDisplayNumber } from "@/lib/whatsapp";
 import { OnboardingForm } from "@/components/OnboardingForm";
 import { ThemeSwitcher } from "@/components/ThemeProvider";
 
@@ -15,17 +16,18 @@ export const dynamic = "force-dynamic";
 export default async function OnboardingPage() {
   const cookieStore = await cookies();
 
-  // Already logged in -> go straight to Telegram
   const sessionToken = cookieStore.get(AUTH_COOKIE_NAME)?.value;
   if (await verifySessionToken(sessionToken)) {
     redirect("/");
   }
 
-  // Must have passed Step 1 (PIN verification) first
   const pendingToken = cookieStore.get(PIN_PENDING_COOKIE_NAME)?.value;
-  if (!(await verifyPendingPinToken(pendingToken))) {
+  const pending = await parsePendingOnboardingToken(pendingToken);
+  if (!pending) {
     redirect("/login");
   }
+
+  const verifiedPhone = formatDisplayNumber(pending.verifiedPhone);
 
   return (
     <main className="tg-chat-canvas relative flex min-h-screen items-center justify-center p-4">
@@ -41,7 +43,7 @@ export default async function OnboardingPage() {
 
           <span className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[#3390ec]/25 bg-[#3390ec]/10 px-3 py-0.5 text-xs font-medium text-[#2481cc] dark:text-sky-300">
             <UserCheck className="h-3.5 w-3.5" />
-            Step 2 of 2
+            Final Step
           </span>
 
           <h1 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-50">
@@ -53,7 +55,7 @@ export default async function OnboardingPage() {
           </p>
         </div>
 
-        <OnboardingForm />
+        <OnboardingForm verifiedPhone={verifiedPhone} />
       </div>
     </main>
   );
